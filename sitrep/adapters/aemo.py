@@ -1,11 +1,15 @@
 """AEMO: the Australian Energy Market Operator, which runs the east-coast grid (the NEM).
 
-Every 5 minutes sitrep reads the summary behind AEMO's public NEM dashboard
-(visualisations.aemo.com.au): each region's demand, price and market flags, plus
-AEMO's 10 latest market notices. When all 10 notices are new to sitrep (at
-start-up, or after a burst of notices) it fills in the rest of the last day from
-NEMWeb, AEMO's public file server. At start-up it also fetches the last two days
-of 5-minute demand once, for the chart.
+Everything comes from NEMWeb (nemweb.com.au), AEMO's public file server, which needs
+no key. Every 5 minutes sitrep reads two folders there:
+
+- Market_Notice: AEMO's market notices, which carry its supply warnings. sitrep
+  fetches the ones from the last day that it hasn't read yet;
+- DispatchIS_Reports: each region's demand, price and market flags, one small zip file
+  per 5 minutes. sitrep fetches the newest, and any from today that it's missing.
+
+The two are read separately, so if one can't be read sitrep still judges by the other.
+For the chart it also reads the days before today from AEMO's monthly demand file.
 
 How it's judged, for your region (NSW unless you change it):
 
@@ -21,10 +25,16 @@ How it's judged, for your region (NSW unless you change it):
 
 Prices are shown but not judged: price spikes are routine on hot evenings.
 
-AEMO is in the "stress" category. Its 5-minute figures are timestamped, so if they
-stop moving on (for longer than content_age_budget_minutes, 20 by default) the
-source shows as frozen. A notice sitrep first sees long after AEMO issued it (after
-an outage, say) still shows, but can't raise an alert.
+AEMO is in the "stress" category. "Normal" needs both halves: if the figures stop
+moving on, or the notices can't be read, for longer than content_age_budget_minutes (20
+by default), a quiet source shows as frozen instead. A warning already in force needs
+only one of them, and a critical one still counts for up to HOLD_HOURS when NEMWeb stops
+answering altogether: going quiet during an emergency doesn't mean it's over. (Not while
+your own internet is down: sitrep looks again as soon as it's back.) A notice sitrep
+first sees more than alert_recency_minutes (60) after AEMO issued it still shows, but
+can't raise an alert. Which warnings are on, and whether they could alert, is saved. After
+a restart, one that's still on can then still alert once AEMO's notices can be read, and
+one that has ended isn't announced again.
 
 AEMO's timestamps are "market time", which is AEST (UTC+10) all year round.
 """
@@ -32,17 +42,23 @@ AEMO's timestamps are "market time", which is AEST (UTC+10) all year round.
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
+import json
 import re
-from dataclasses import asdict, dataclass
+import zipfile
+import zlib
+from collections import Counter
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Iterable
+from typing import Any, Awaitable, Callable, Container, Iterable
 
 import httpx
 from pydantic import Field
 
-from ..models import Assessment, Category, Level, Signal, national
+from ..models import INTERNET_DOWN, Assessment, Category, Level, Signal, national
 from ..util import format_duration
-from .base import AdapterContext, PollingAdapter, PollingSettings, SourceError, describe_error, get_json
+from .base import AdapterContext, PollingAdapter, PollingSettings, SourceError, describe_error, retry_after_seconds
 
 MARKET_TIME = timezone(timedelta(hours=10))
 STEP = 300  # AEMO's figures are for 5-minute intervals
@@ -70,14 +86,17 @@ REGIONS = {
 
 class AemoSettings(PollingSettings):
     interval_seconds: float = 300
-    summary_url: str = "https://visualisations.aemo.com.au/aemo/apps/api/report/ELEC_NEM_SUMMARY"
-    history_url: str = "https://visualisations.aemo.com.au/aemo/apps/api/report/5MIN"
+    # Supply warnings last for hours, so one that sitrep reads late is still worth an alert.
+    alert_recency_minutes: float | None = 60
     notices_url: str = "https://nemweb.com.au/Reports/Current/Market_Notice/"
+    figures_url: str = "https://nemweb.com.au/Reports/Current/DispatchIS_Reports/"
+    history_url: str = "https://nemweb.com.au/Reports/CURRENT/WebData/NEM/PRICEANDDEMAND/"
     # Your region: NSW1, QLD1, VIC1, SA1 or TAS1.
     region: str = Field("NSW1", pattern=r"^(NSW1|QLD1|VIC1|SA1|TAS1)$")
-    # Notices from this far back are shown and, when sitrep has missed some, fetched from NEMWeb.
+    # Notices from this far back are shown, and fetched when sitrep starts (rounded up to
+    # whole days). Two busy days in December 2026 had 162.
     notice_hours: float = 24
-    backfill_max_notices: int = Field(100, ge=10)
+    backfill_max_notices: int = Field(200, ge=10)
     # Demand falling by this share (compared with the highest reading in the half hour
     # before) for 10 minutes running is elevated, and stays so for drop_hold_minutes.
     demand_drop: float = Field(0.25, gt=0, lt=1)
@@ -89,13 +108,18 @@ class AemoSettings(PollingSettings):
 
 
 def market_time(text: str) -> float:
-    """'2026-10-29T15:00:00' (AEMO market time) as a Unix timestamp."""
-    return datetime.fromisoformat(text.strip()).replace(tzinfo=MARKET_TIME).timestamp()
+    """'2026/10/29 15:00:00' (AEMO market time) as a Unix timestamp."""
+    return datetime.fromisoformat(text.strip().replace("/", "-")).replace(tzinfo=MARKET_TIME).timestamp()
 
 
 def market_day(ts: float) -> str:
     """The market-time date of a timestamp, as NEMWeb writes it in file names: '20261029'."""
     return datetime.fromtimestamp(ts, MARKET_TIME).strftime("%Y%m%d")
+
+
+def day_start(ts: float) -> float:
+    """Midnight (market time) at the start of a timestamp's day."""
+    return datetime.strptime(market_day(ts), "%Y%m%d").replace(tzinfo=MARKET_TIME).timestamp()
 
 
 # --- Market notices ---
@@ -124,13 +148,6 @@ def make_notice(notice_id: int, time: float, type_: str, title: str, body: str) 
     title = re.sub(r"\s+", " ", title).strip()
     body = body.replace("\r\n", "\n").strip()
     return Notice(notice_id, time, type_.strip().upper(), title, body, notice_regions(title, body))
-
-
-def parse_summary_notice(raw: dict[str, Any]) -> Notice:
-    return make_notice(
-        int(raw["NOTICEID"]), market_time(raw["EFFECTIVEDATE"]),
-        raw.get("TYPEID") or "", raw.get("EXTERNALREFERENCE") or "", raw.get("REASON") or "",
-    )
 
 
 _FILE_FIELDS = {
@@ -243,6 +260,11 @@ LABELS = {
 
 SEVERE = {"lor3", "load_shed", "suspension"}  # these count wherever they happen
 
+# How long warnings still count on AEMO's last word, once sitrep can't read its notices.
+HOLD_HOURS = 12
+
+ON_KEY = "aemo:on"  # where the database keeps which warnings were on at the last check
+
 
 def condition_level(name: str, home: bool) -> str:
     """How much a condition matters: a Level value, or "watch"/"info" for ones that don't count."""
@@ -262,6 +284,11 @@ class Condition:
     since: float
     notice: Notice | None  # the latest notice about it; None when only a market flag says so
     level: str = "info"
+    ids: tuple[int, ...] = ()  # every notice that has said it's on
+
+    @property
+    def key(self) -> str:
+        return f"aemo:{self.name}:{self.region}"
 
 
 def active_conditions(notices: Iterable[Notice], now: float) -> list[Condition]:
@@ -278,9 +305,43 @@ def active_conditions(notices: Iterable[Notice], now: float) -> list[Condition]:
                 state.pop(key, None)
             elif key in state:
                 state[key].notice = notice
+                state[key].ids += (notice.id,)
             else:
-                state[key] = Condition(name, region, notice.time, notice)
+                state[key] = Condition(name, region, notice.time, notice, ids=(notice.id,))
     return [c for c in state.values() if now - c.notice.time <= CONDITION_HOURS[c.name] * 3600]
+
+
+FLAG_MINUTES = 20  # a market flag older than this no longer says how things are now
+
+
+def current_conditions(
+    regions: dict[str, RegionNow], notices: list[Notice], home: str, now: float, listed_at: float | None,
+    held: Container[str] = (),
+) -> list[Condition]:
+    """What's in force, worst first, going by AEMO's notices and its live market flags.
+
+    listed_at is when sitrep last saw the list of notices. held is what was already on (as
+    Condition.key), when the notices that would say it's over can't be read: its market flag
+    then counts for HOLD_HOURS, like a notice does.
+    """
+    listed = listed_at is not None and now - listed_at <= HOLD_HOURS * 3600
+    conditions = active_conditions(notices, now) if listed else []
+    ended = {}  # when AEMO last said each thing was over
+    for notice in sorted(notices, key=lambda n: n.id):
+        if (what := classify(notice)) and what[1] == "end":
+            ended.update({(what[0], region): notice.time for region in notice.regions})
+    # The flags count even without a notice, but only while the figures they came with are current.
+    for region in regions.values():
+        flags = [("suspension", region.suspended), ("apc", region.apc and region.id == home)]
+        for name, flagged in flags:
+            found = Condition(name, region.id, region.at, None)
+            limit = HOLD_HOURS * 3600 if found.key in held else FLAG_MINUTES * 60
+            if (flagged and region.id in REGIONS and now - region.at <= limit
+                    and region.at > ended.get((name, region.id), 0) and not any(c.key == found.key for c in conditions)):
+                conditions.append(found)
+    for c in conditions:
+        c.level = condition_level(c.name, c.region == home)
+    return sorted(conditions, key=lambda c: (LEVEL_ORDER[c.level], c.region != home, -c.since))
 
 
 def notice_level(notice: Notice, home: str) -> str | None:
@@ -380,48 +441,78 @@ def _number(value: Any) -> float | None:
         return None
 
 
-def parse_summary(data: Any) -> tuple[dict[str, RegionNow], list[Notice]]:
+_DISPATCH_ROW = re.compile(r'HREF="([^"]*?PUBLIC_DISPATCHIS_(\d{12})_\d+\.zip)"', re.IGNORECASE)
+
+
+def parse_dispatch_listing(html: str, base: str) -> dict[float, str]:
+    """NEMWeb's page of 5-minute files: {the end of each interval: its file's address}."""
+    root = httpx.URL(base)
+    return {
+        datetime.strptime(stamp, "%Y%m%d%H%M").replace(tzinfo=MARKET_TIME).timestamp(): str(root.join(href))
+        for href, stamp in _DISPATCH_ROW.findall(html)
+    }
+
+
+MAX_UNZIPPED_BYTES = 5_000_000  # a 5-minute file is about 160 kB unzipped
+
+
+def unzip(content: bytes) -> str:
+    """The one file inside a NEMWeb zip, unzipped in memory, giving up if it's suspiciously big."""
     try:
-        rows = data["ELEC_NEM_SUMMARY"]
-        raw_notices = data.get("ELEC_NEM_SUMMARY_MARKET_NOTICE") or []
-    except (TypeError, KeyError) as exc:
-        raise SourceError("AEMO's summary is missing its regions") from exc
+        with zipfile.ZipFile(io.BytesIO(content)) as archive, archive.open(archive.namelist()[0]) as file:
+            data = file.read(MAX_UNZIPPED_BYTES + 1)
+    except (zipfile.BadZipFile, zlib.error, EOFError, IndexError, RuntimeError) as exc:
+        raise SourceError("NEMWeb sent a zip file that can't be opened") from exc
+    if len(data) > MAX_UNZIPPED_BYTES:
+        raise SourceError("NEMWeb sent a zip file that's far too big")
+    return data.decode("utf-8", errors="replace")
+
+
+def parse_dispatch(text: str) -> dict[str, RegionNow]:
+    """Each region's figures, from the CSV inside one of NEMWeb's 5-minute files.
+
+    The file holds several tables. A row starting with "I" names a table's columns and the
+    "D" rows after it are its data, so columns are found by name, in case AEMO moves them.
+    """
+    columns: dict[str, list[str]] = {}
+    found: dict[str, dict[str, str]] = {}
+    for row in csv.reader(io.StringIO(text)):
+        if row[1:2] != ["DISPATCH"] or row[2:3] not in (["PRICE"], ["REGIONSUM"]):
+            continue
+        if row[0] == "I":
+            columns[row[2]] = row
+        elif row[0] == "D":
+            values = dict(zip(columns.get(row[2], []), row))
+            # When AEMO steps in, it works each interval out twice; prices come from run 0.
+            if _number(values.get("INTERVENTION")) == 0:
+                found.setdefault(values.get("REGIONID", ""), {}).update(values)
     regions = {}
-    for row in rows:
+    for region, values in found.items():
         try:
-            region = RegionNow(
-                id=row["REGIONID"],
-                at=market_time(row["SETTLEMENTDATE"]),
-                demand=_number(row.get("TOTALDEMAND")),
-                price=_number(row.get("PRICE")),
-                suspended=_number(row.get("MARKETSUSPENDEDFLAG")) == 1,
-                apc=_number(row.get("APCFLAG")) == 1,
+            regions[region] = RegionNow(
+                id=region,
+                at=market_time(values["SETTLEMENTDATE"]),
+                demand=_number(values.get("TOTALDEMAND")),
+                price=_number(values.get("RRP")),
+                suspended=_number(values.get("MARKETSUSPENDEDFLAG")) == 1,
+                # A set of bits: 1 means prices are capped, and others can be set as well.
+                apc=int(_number(values.get("APCFLAG")) or 0) & 1 == 1,
             )
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, ValueError):
             continue
-        regions[region.id] = region
-    notices = []
-    for raw in raw_notices:
-        try:
-            notices.append(parse_summary_notice(raw))
-        except (KeyError, TypeError, ValueError):
-            continue
-    return regions, notices
+    return regions
 
 
-def parse_history(data: Any, region: str) -> dict[float, tuple[float, float | None]]:
-    """AEMO's 5-minute figures for one region: {interval end: (demand MW, price $/MWh)}."""
+def parse_history(text: str, region: str) -> dict[float, tuple[float, float | None]]:
+    """One of AEMO's monthly demand files, or just the end of one: {interval end: (demand MW, price $/MWh)}.
+
+    Its columns are region, time, demand, price and period type. The end of a file starts
+    partway through a row, which is skipped because it doesn't fit.
+    """
     out = {}
-    for row in (data or {}).get("5MIN") or []:
-        if row.get("REGIONID") != region or row.get("PERIODTYPE", "ACTUAL") != "ACTUAL":
-            continue
-        demand = _number(row.get("TOTALDEMAND"))
-        if demand is None:
-            continue
-        try:
-            out[market_time(row["SETTLEMENTDATE"])] = (demand, _number(row.get("RRP")))
-        except (KeyError, TypeError, ValueError):
-            continue
+    for row in csv.reader(io.StringIO(text)):
+        if len(row) == 5 and row[0] == region and (demand := _number(row[2])) is not None:
+            out[market_time(row[1])] = (demand, _number(row[3]))
     return out
 
 
@@ -441,8 +532,9 @@ def find_drop(history: dict[float, tuple[float, float | None]], s: AemoSettings,
 
     Two readings in a row (10 minutes) must both be at least demand_drop below the highest
     reading in the half hour before them, so one odd reading can't set it off. On real
-    data, clouds passing over rooftop solar move NSW demand by up to about 13% this way;
-    the tower collapse in Victoria on 13 February 2024 moved it by 26%.
+    data, clouds passing over rooftop solar moved NSW demand by up to 18.3% this way
+    between October and December 2026; the tower collapse in Victoria on 13 February 2024
+    moved it by 26%.
     """
     best = None
     for at in sorted(t for t in history if now - s.drop_hold_minutes * 60 <= t <= now + STEP):
@@ -508,7 +600,8 @@ def _describe(group: list[Condition], now: float) -> str:
     if name == "load_shed":
         return f"AEMO directed load shedding in {where}{when}"
     if name == "suspension":
-        return f"AEMO suspended the electricity market in {where}{when}" if first.notice             else f"The electricity market is suspended in {where}"
+        return f"AEMO suspended the electricity market in {where}{when}" if first.notice \
+            else f"The electricity market is suspended in {where}"
     if name == "apc":
         return f"Prices in {where} are capped after a long run of extreme ones"
     if name == "significant_event":
@@ -527,6 +620,9 @@ def _sentences(conditions: list[Condition], now: float) -> list[str]:
 
 LEVEL_ORDER = {Level.CRITICAL.value: 0, Level.ELEVATED.value: 1, "watch": 2, "info": 3}
 
+# What sitrep reads from AEMO, in two halves that can fail separately.
+HALVES = {"notices": "supply warnings", "figures": "demand figures"}
+
 
 def assess(
     regions: dict[str, RegionNow],
@@ -536,24 +632,26 @@ def assess(
     now: float,
     alertable: dict[int, bool] | None = None,
     drop_alertable: bool = True,
+    *,
+    conditions: list[Condition],
+    listed_at: float | None,
+    notices_at: float | None,
+    problems: dict[str, str] | None = None,
 ) -> Assessment:
-    """alertable says, per notice id, whether sitrep saw it soon enough to alert on it."""
+    """alertable says, per notice id, whether sitrep saw it soon enough to alert on it.
+
+    conditions are what's in force (from current_conditions).
+    listed_at is when sitrep last saw AEMO's list of notices, and notices_at is when it had
+    last read everything on the list (None: not since it started). problems is what went
+    wrong this time, for each of HALVES that failed.
+    """
     home = s.region
     home_name = REGIONS[home].name
     current = regions.get(home)
-    if current is None:
-        raise SourceError(f"AEMO's summary has no figures for {home_name}")
+    figures_at = current.at if current else None
+    problems = problems or {}
+    unread = [f"can't read AEMO's {HALVES[half]} ({why})" for half, why in problems.items()]
 
-    conditions = active_conditions(notices, now)
-    # The market flags are AEMO's live state, so they count even without a notice.
-    for region in regions.values():
-        flags = [("suspension", region.suspended), ("apc", region.apc and region.id == home)]
-        for name, flagged in flags:
-            if flagged and region.id in REGIONS and not any(c.name == name and c.region == region.id for c in conditions):
-                conditions.append(Condition(name, region.id, region.at, None))
-    for c in conditions:
-        c.level = condition_level(c.name, c.region == home)
-    conditions.sort(key=lambda c: (LEVEL_ORDER[c.level], c.region != home, -c.since))
     counted = [c for c in conditions if c.level in (Level.CRITICAL.value, Level.ELEVATED.value)]
     drop = find_drop(history, s, now)
 
@@ -563,19 +661,30 @@ def assess(
             f"{home_name} demand fell {drop.share:.0%} in half an hour ({mw(drop.before)} to {mw(drop.after)}, "
             f"{_ago(now, drop.at)}), which usually means a large area has lost power"
         )
-    if any(c.level == Level.CRITICAL.value for c in counted):
-        level = Level.CRITICAL
-    elif reasons:
-        level = Level.ELEVATED
+    if reasons:
+        level = Level.CRITICAL if any(c.level == Level.CRITICAL.value for c in counted) else Level.ELEVATED
+        reasons += unread
+        # One half is enough to keep a warning going, and the reason says what can't be read. A
+        # critical one needs neither: HOLD_HOURS ends it, not the age of the figures.
+        content_at = max(t for t in (listed_at, figures_at, drop.at if drop else None) if t is not None)
+        if level is Level.CRITICAL:
+            content_at = now
     else:
-        level = Level.NORMAL
-        figures = [f"demand {mw(current.demand)}" if current.demand is not None else None,
-                   f"price {dollars(current.price)}" if current.price is not None else None]
-        figures = [f for f in figures if f]
-        reason = f"{home_name} grid normal" + (f" ({', '.join(figures)})" if figures else "")
-        watch = [c for c in conditions if c.region == home]
-        reasons = [reason + ("; " + "; ".join(_sentences(watch, now)) if watch else "; no supply warnings from AEMO")]
-
+        # Normal has to be true of both halves, so it's only as current as the older one.
+        known = [t for t in (notices_at, figures_at) if t is not None]
+        level = Level.NORMAL if len(known) == 2 else Level.LEARNING
+        content_at = min(known, default=listed_at)
+        figures = [f"demand {mw(current.demand)}" if current and current.demand is not None else None,
+                   f"price {dollars(current.price)}" if current and current.price is not None else None]
+        figures = ", ".join(f for f in figures if f)
+        if not unread:
+            reasons = [f"{home_name} grid normal" + (f" ({figures})" if figures else "")]
+        elif figures:
+            reasons = [f"{home_name} {figures}"]
+        watch = _sentences([c for c in conditions if c.region == home], now)
+        if not watch and "notices" not in problems:
+            watch = ["no supply warnings from AEMO"]
+        reasons += watch + unread
     recent = [n for n in notices if now - n.time <= s.notice_hours * 3600 and n.time <= now + 600]
     shown = [
         {
@@ -588,7 +697,7 @@ def assess(
     details = {
         "region": home,
         "region_name": home_name,
-        "now": asdict(current),
+        "now": asdict(current) if current else None,
         "regions": [
             {**asdict(r), "name": REGIONS[r.id].name}
             for r in sorted(regions.values(), key=lambda r: (r.id != home, r.id)) if r.id in REGIONS
@@ -608,13 +717,17 @@ def assess(
         "notice_hours": s.notice_hours,
         "drop": {**asdict(drop), "share": drop.share} if drop else None,
         "demand_drop": s.demand_drop,
-        "chart": chart(history, current.at),
+        "chart": chart(history, figures_at or now - now % STEP),
+        "unread": list(problems),
+        "feeds_failing": unread,
     }
     signals = [
         Signal(
-            f"aemo:{c.name}:{c.region}", Level(c.level), (national("power"),),
+            c.key, Level(c.level), (national("power"),),
             title=f"{LABELS[c.name][0]} in {REGIONS[c.region].name}: {LABELS[c.name][1]}",
-            alertable=(alertable or {}).get(c.notice.id, True) if c.notice else True,
+            # An update that sitrep read late mustn't cancel the alert for a warning it saw in time.
+            # (AemoAdapter._carry_on then allows for what was on before.)
+            alertable=not c.ids or any((alertable or {}).get(i, True) for i in c.ids),
             at=c.since, emergency=c.name in ("lor3", "load_shed") and c.region == home,
         )
         for c in counted
@@ -623,7 +736,8 @@ def assess(
         signals.append(Signal("aemo:drop", Level.ELEVATED, (national("power"),),
                               title=f"{home_name} electricity demand fell {drop.share:.0%} in half an hour",
                               alertable=drop_alertable, at=drop.at))
-    return Assessment(level, "; ".join(reasons), details, content_at=current.at, signals=tuple(signals))
+    reason = "; ".join(reasons)
+    return Assessment(level, reason[0].upper() + reason[1:], details, content_at=content_at, signals=tuple(signals))
 
 
 # --- The adapter ---
@@ -639,44 +753,65 @@ class AemoAdapter(PollingAdapter):
     Settings = AemoSettings
     settings: AemoSettings
 
-    # Seconds to wait for the two-day history, which is large (about 700 kB).
-    history_timeout_seconds = 45
-    # Fetch at most this many NEMWeb notice files at once.
-    backfill_concurrency = 4
+    # Seconds each half of a check may take, so that a slow one can't hold up the other.
+    half_timeout_seconds = 50
+    # Seconds to wait for the days before today, which only the chart needs.
+    history_timeout_seconds = 25
+    # Fetch at most this many small files at once.
+    file_concurrency = 4
+    # A warning first seen over an hour late can't alert, so keep looking every few minutes while NEMWeb is down.
+    retry_max_seconds = 300
+    # Fetch at most this many 5-minute files per check (about 20 kB each). After a restart
+    # the chart's figures for today fill in at this rate, newest first.
+    figures_per_poll = 12
+    # Try a notice this many times if it makes no sense (it may still be being written).
+    garbled_tries = 3
 
     def __init__(self, ctx: AdapterContext, settings: AemoSettings) -> None:
         super().__init__(ctx, settings)
         self._notices: dict[int, Notice] = {}
+        self._garbled: Counter[int] = Counter()
+        self._listed_at: float | None = None  # when sitrep last saw the list of notices...
+        self._notices_at: float | None = None  # ...and had read everything on it
+        self._regions: dict[str, RegionNow] = {}
+        self._started_at = ctx.clock()
+        # The signals that were on at the last check, and whether each could alert. It's saved,
+        # to go by after a restart until all the notices have been read again.
+        try:
+            self._on: dict[str, bool] = dict(json.loads(ctx.db.kv_get(ON_KEY) or "{}"))
+        except (TypeError, ValueError):
+            self._on = {}
+        # The ones that could alert before the restart, and haven't turned up again yet.
+        self._unsure = {key for key, could in self._on.items() if could}
         self._history: dict[float, tuple[float, float | None]] = {}
-        self._need_backfill = True
-        self._backfill_tried_at = float("-inf")
         self._history_tried_at = float("-inf")
 
     async def poll(self) -> Assessment:
         now = self.ctx.clock()
         s = self.settings
-        regions, notices = parse_summary(await get_json(self.ctx.http, s.summary_url, "AEMO"))
-
-        # The summary only carries the 10 latest notices. If sitrep knows none of them,
-        # it may have missed some, so it reads the rest of the last day from NEMWeb.
-        if notices and not any(n.id in self._notices for n in notices):
-            self._need_backfill = True
-        for n in notices:
-            self._notices[n.id] = n
-        if self._need_backfill and now - self._backfill_tried_at >= 600:
-            self._backfill_tried_at = now
-            await self._backfill_notices(now)
-
-        current = regions.get(s.region)
-        if current and current.demand is not None:
-            if self._history_gap(current.at) and now - self._history_tried_at >= 3600:
-                self._history_tried_at = now
-                await self._fill_history()
-            self._history[current.at] = (current.demand, current.price)
+        results = await asyncio.gather(
+            asyncio.wait_for(self._read_notices(now), self.half_timeout_seconds),
+            asyncio.wait_for(self._read_figures(now), self.half_timeout_seconds),
+            return_exceptions=True,
+        )
+        errors = {half: r for half, r in zip(HALVES, results) if isinstance(r, BaseException)}
+        conditions = current_conditions(self._regions, list(self._notices.values()), s.region, now, self._listed_at,
+                                        held=self._on if "notices" in errors else ())
+        # A list that was read with some notices missing still counts for the ones it gave.
+        if len(errors) == len(HALVES) and self._listed_at != now and not self._holding(conditions, now):
+            if self._notices_at is not None:  # otherwise it has only just started, and can't tell what's still on
+                self._remember({key: could for key, could in self._on.items() if any(c.key == key for c in conditions)})
+            raise max(errors.values(), key=lambda exc: getattr(exc, "retry_after", None) or 0)
+        problems = {half: describe_error(exc) for half, exc in errors.items()}
+        for half, why in problems.items():
+            self.log.warning("Couldn't read AEMO's %s (%s); carrying on without them", HALVES[half], why)
+        if self._chart_gap(now) and now - self._history_tried_at >= 3600:
+            self._history_tried_at = now
+            await self._fill_history(now)
 
         self._forget(now)
         alertable = {
-            n.id: self.see_item(str(n.id), n.time, title=f"AEMO: {n.title}", level=mark or "info", now=now).alertable
+            n.id: self._read_in_time(n, mark or "info", now)
             for n in self._notices.values()
             if (mark := notice_level(n, s.region)) or classify(n)
         }
@@ -687,58 +822,164 @@ class AemoAdapter(PollingAdapter):
                 f"drop:{int(drop.at)}", drop.at, level=Level.ELEVATED.value, now=now,
                 title=f"{REGIONS[s.region].name} electricity demand fell {drop.share:.0%} in half an hour",
             ).alertable
-        assessment = assess(regions, list(self._notices.values()), self._history, s, now, alertable, drop_alertable)
+        assessment = assess(
+            self._regions, list(self._notices.values()), self._history, s, now, alertable, drop_alertable,
+            conditions=conditions, listed_at=self._listed_at, notices_at=self._notices_at, problems=problems,
+        )
+        signals = self._carry_on(assessment.signals, flag_only={c.key for c in conditions if not c.ids})
+        self._remember({x.key: x.alertable for x in signals})
         self._add_to_timeline(assessment, now)
-        return assessment
+        return replace(assessment, signals=signals)
 
-    def _history_gap(self, latest: float) -> bool:
-        """True if sitrep has no figures for the half hour before the latest interval."""
-        return not any(latest - 1800 <= t < latest for t in self._history)
+    def _holding(self, conditions: list[Condition], now: float) -> bool:
+        """Whether to go on with what was in force when nothing can be read: only if that was critical.
 
-    async def _fill_history(self) -> None:
-        try:
-            response = await self.ctx.http.post(
-                self.settings.history_url, json={"timeScale": ["5MIN"]},
-                headers={"Accept": "application/json"}, timeout=self.history_timeout_seconds,
-            )
-            response.raise_for_status()
-            self._history.update(parse_history(response.json(), self.settings.region))
-        except Exception as exc:  # the chart can build up from the summary instead
-            self.log.warning("Couldn't fetch AEMO's demand history (%s); the chart will fill in over time",
-                             describe_error(exc))
+        Calling it over because AEMO stopped answering would be a false all-clear. But if it's your own
+        internet that's down, sitrep looks again as soon as it's back, so there's no need to guess.
+        """
+        return any(c.level == Level.CRITICAL.value for c in conditions) \
+            and not any(INTERNET_DOWN in view.flags for view in self.ctx.board.views(now))
 
-    async def _backfill_notices(self, now: float) -> None:
+    def _read_in_time(self, notice: Notice, level: str, now: float) -> bool:
+        """Remember a notice, and say whether it was new enough to alert when sitrep first read it.
+
+        After a restart every notice is read again, and the one that ended a warning may be missing at
+        first. So until they've all been read, one from before the restart doesn't count here: self._on
+        says if its warning was still on.
+        """
+        seen = self.see_item(str(notice.id), notice.time, title=f"AEMO: {notice.title}", level=level, now=now)
+        return seen.alertable and (self._notices_at is not None or seen.first_seen >= self._started_at)
+
+    def _carry_on(self, signals: tuple[Signal, ...], flag_only: set[str]) -> tuple[Signal, ...]:
+        """Let a warning that was already on keep its answer to "can this alert?".
+
+        One that could alert still can for as long as it's on, even if the notice that now carries it
+        was read too late to alert by itself: otherwise it would look over. One that couldn't stays
+        quiet when only its market flag is left, because that's the end of it and not news.
+        """
+        def could(x: Signal) -> bool:
+            before = self._on.get(x.key)
+            return before if before or (before is False and x.key in flag_only) else x.alertable
+
+        return tuple(replace(x, alertable=could(x)) for x in signals)
+
+    def _remember(self, on: dict[str, bool]) -> None:
+        """Save which signals are on, and whether each could alert."""
+        # Until all the notices have been read, one it hasn't come across since the restart may still be on.
+        self._unsure = self._unsure - on.keys() if self._notices_at is None else set()
+        self._on = dict.fromkeys(self._unsure, True) | on
+        self.ctx.db.kv_set(ON_KEY, json.dumps(self._on))
+
+    async def _get(self, url: str, headers: dict[str, str] | None = None) -> httpx.Response:
+        response = await self.ctx.http.get(url, headers=headers)
+        if response.status_code == 429:
+            raise SourceError("NEMWeb asked sitrep to slow down (HTTP 429)", retry_after_seconds(response))
+        response.raise_for_status()
+        return response
+
+    async def _each(self, fetch: Callable[[Any], Awaitable[None]], items: Iterable[Any]) -> list[BaseException]:
+        """Fetch several small files, a few at a time. Returns what went wrong, if anything did."""
+        limit = asyncio.Semaphore(self.file_concurrency)
+
+        async def one(item: Any) -> None:
+            async with limit:
+                await fetch(item)
+
+        results = await asyncio.gather(*(one(item) for item in items), return_exceptions=True)
+        return [r for r in results if isinstance(r, BaseException)]
+
+    async def _read_notices(self, now: float) -> None:
+        """Read the recent notices that sitrep doesn't have yet. Raises if any can't be read."""
         s = self.settings
-        try:
-            response = await self.ctx.http.get(s.notices_url)
-            response.raise_for_status()
-            first_day = market_day(now - s.notice_hours * 3600)
-            wanted = [
-                f for f in parse_listing(response.text, s.notices_url)
-                if f.id not in self._notices and f.day >= first_day
-            ]
-            wanted = sorted(wanted, key=lambda f: f.id)[-s.backfill_max_notices:]
-            limit = asyncio.Semaphore(self.backfill_concurrency)
+        listed = parse_listing((await self._get(s.notices_url)).text, s.notices_url)
+        # AEMO issues notices every day (the longest gap in late 2026 was 20 hours), so an
+        # empty or old list means something is wrong, not that there are no warnings.
+        if not listed or max(f.day for f in listed) < market_day(now - 2 * 86400):
+            raise SourceError("NEMWeb listed no recent notices")
+        if self._listed_at is not None and now - self._listed_at > HOLD_HOURS * 3600:
+            self._notices.clear()  # what they said may have ended since, so start again as after a restart
+        self._listed_at = now
+        first_day = market_day(now - s.notice_hours * 3600)
+        wanted = [
+            f for f in listed
+            if f.day >= first_day and f.id not in self._notices and self._garbled[f.id] < self.garbled_tries
+        ]
+        wanted = sorted(wanted, key=lambda f: f.id, reverse=True)
+        wanted, later = wanted[: s.backfill_max_notices], wanted[s.backfill_max_notices:]
 
-            async def fetch(f: ListedNotice) -> Notice:
-                async with limit:
-                    r = await self.ctx.http.get(f.url)
-                    r.raise_for_status()
-                    return parse_notice_file(r.text)
+        async def fetch(f: ListedNotice) -> None:
+            text = (await self._get(f.url)).text
+            try:
+                self._notices[f.id] = parse_notice_file(text)
+            except (SourceError, ValueError):
+                self._garbled[f.id] += 1
+                if self._garbled[f.id] == self.garbled_tries:
+                    self.log.warning("Giving up on AEMO notice %d, which makes no sense to sitrep: %s", f.id, f.url)
+                raise
 
-            results = await asyncio.gather(*(fetch(f) for f in wanted), return_exceptions=True)
-        except Exception as exc:
-            self.log.warning("Couldn't read AEMO's notices from NEMWeb (%s); will try again in 10 minutes", exc)
-            return
-        failed = [r for r in results if isinstance(r, BaseException)]
-        for r in results:
-            if isinstance(r, Notice):
-                self._notices[r.id] = r
+        failed = await self._each(fetch, wanted)
         if failed:
-            self.log.warning("Couldn't read %d of %d notices from NEMWeb; will try again in 10 minutes",
-                             len(failed), len(results))
-        else:
-            self._need_backfill = False
+            raise SourceError(f"{len(failed)} of {len(wanted)} new notices: {describe_error(failed[0])}")
+        if later:
+            raise SourceError(f"{len(later)} older notices still to read")
+        self._notices_at = now
+
+    async def _read_figures(self, now: float) -> None:
+        """Read the newest 5-minute figures, and some of any that are missing from today.
+
+        Raises if the newest can't be read, or are too old to count.
+        """
+        s = self.settings
+        files = parse_dispatch_listing((await self._get(s.figures_url)).text, s.figures_url)
+        if not files:
+            raise SourceError("NEMWeb listed no 5-minute files")
+        newest = max(files)
+        got_newest = s.region in self._regions and self._regions[s.region].at >= newest
+        since = min(day_start(now), now - 3600)  # find_drop needs the last hour, even just after midnight
+        wanted = [t for t in files if (t >= since and t not in self._history) or (t == newest and not got_newest)]
+        wanted = sorted(wanted, reverse=True)[: self.figures_per_poll]
+
+        async def fetch(at: float) -> None:
+            regions = parse_dispatch(unzip((await self._get(files[at])).content))
+            home = regions.get(s.region)
+            if home is None:
+                raise SourceError(f"no figures for {REGIONS[s.region].name} in NEMWeb's file")
+            if home.demand is not None:
+                self._history[home.at] = (home.demand, home.price)
+            if s.region not in self._regions or home.at >= self._regions[s.region].at:
+                self._regions = regions
+
+        failed = await self._each(fetch, wanted)
+        current = self._regions.get(s.region)
+        if failed and (current is None or current.at < newest):
+            raise failed[0]
+        if self.content_budget is not None and now - current.at > self.content_budget:
+            raise SourceError(f"the newest are {format_duration(now - current.at)} old")
+
+    def _chart_gap(self, now: float) -> bool:
+        """True if sitrep is missing any figures from the part of the last two days before today."""
+        midnight = day_start(now)
+        steps = int((midnight - (now - 2 * 86400)) // STEP)
+        return any(midnight - i * STEP not in self._history for i in range(steps))
+
+    async def _fill_history(self, now: float) -> None:
+        """Fill in the days before today from the end of AEMO's monthly file, for the chart.
+
+        AEMO adds each day to that file just after midnight, so today comes from the
+        5-minute files instead. On the 2nd of a month the two days are in two files.
+        """
+        months = {market_day(t)[:6] for t in (now - 2 * 86400, day_start(now) - 1)}
+        try:
+            async with asyncio.timeout(self.history_timeout_seconds):
+                for month in sorted(months):
+                    response = await self._get(
+                        f"{self.settings.history_url}PRICE_AND_DEMAND_{month}_{self.settings.region}.CSV",
+                        headers={"Range": "bytes=-40000"},  # about three days' worth
+                    )
+                    self._history.update(parse_history(response.text, self.settings.region))
+        except Exception as exc:  # only the chart needs it
+            self.log.warning("Couldn't read AEMO's demand before today (%s); will try again in an hour",
+                             describe_error(exc))
 
     def _forget(self, now: float) -> None:
         """Keep two days of figures and the notices that can still matter."""

@@ -1,5 +1,6 @@
 .env
 /data/
+/data-backup-*/
 .venv/
 .git/
 .pytest_cache/

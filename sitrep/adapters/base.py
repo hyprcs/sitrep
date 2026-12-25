@@ -254,6 +254,8 @@ class PollingAdapter(SourceAdapter):
 
     # A single poll that takes longer than this is abandoned and counted as a failure.
     poll_timeout_seconds: ClassVar[float] = 120
+    # While a source keeps failing, never wait longer than this to try again (http.retry_max_seconds if that's less).
+    retry_max_seconds: ClassVar[float] = float("inf")
 
     @property
     def stale_after(self) -> float:
@@ -283,7 +285,7 @@ class PollingAdapter(SourceAdapter):
                 failures += 1
                 self.report_failure(exc)
                 delay = retry_delay(
-                    failures, http.retry_first_seconds, http.retry_max_seconds,
+                    failures, http.retry_first_seconds, min(http.retry_max_seconds, self.retry_max_seconds),
                     getattr(exc, "retry_after", None),
                 )
             else:

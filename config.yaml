@@ -504,20 +504,23 @@ sources:
           no_ai: true }
 
   # AEMO: the operator of the east-coast electricity grid (the NEM). Demand, price and
-  # market notices for your region, from AEMO's public dashboard and NEMWeb. In the
+  # market notices for your region, from NEMWeb, AEMO's public file server. In the
   # "stress" category.
   aemo:
     enabled: true
     interval_seconds: 300
-    # AEMO's figures are for 5-minute intervals.
+    # AEMO's figures are for 5-minute intervals. A supply warning still counts when only
+    # the figures are too old.
     content_age_budget_minutes: 20
+    # Supply warnings last for hours, so one sitrep reads up to an hour late can still alert.
+    alert_recency_minutes: 60
     # Your region: NSW1, QLD1, VIC1, SA1 or TAS1.
     region: NSW1
     # In your region, an actual LOR3, load shedding or a suspended market is critical;
     # an actual LOR2, capped prices or a "significant power system event" is elevated.
     # Elsewhere in the NEM, an actual LOR3, load shedding or a suspended market is elevated.
     # Demand falling by this share within half an hour (two readings in a row) is
-    # elevated too. Passing clouds move NSW demand by up to about 13%.
+    # elevated too. Passing clouds move NSW demand by up to about 18%.
     demand_drop: 0.25
     drop_hold_minutes: 60
     # Notices from this far back are shown on the dashboard.

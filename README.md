@@ -3,8 +3,8 @@
 A self-hosted dashboard that tells you at a glance whether something big is going
 wrong in Sydney or Australia: an internet or telco collapse, a major cyber incident,
 or a major physical incident. It runs on your own computer or NAS, keeps working
-when your internet is down, and only raises the alarm when several independent
-sources agree.
+when your internet is down, and raises the alarm when one source is critical or when
+different kinds of source point to the same event.
 
 > **sitrep is not an emergency service.** In an emergency call **000**. For official
 > warnings use [Hazards Near Me NSW](https://www.nsw.gov.au/emergency/hazards-near-me-app),
@@ -118,8 +118,9 @@ when it's catching up on hours of feed items. So every item (an ACSC advisory, a
 notice, a Bluesky spike) remembers when sitrep first saw it. One that was already more
 than 15 minutes old by then is shown on the dashboard and the timeline, but can't set
 off an alert. Slower sources get their poll interval plus their usual publishing delay
-instead (ACSC: 25 minutes), or they could never alert at all. A new version of an item
-(an updated warning, say) counts as new. So after an outage the dashboard can show
+instead (ACSC: 25 minutes), or they could never alert at all, and AEMO's notices get an
+hour, because its warnings last for hours. A new version of an item (an updated warning,
+say) counts as new. So after an outage the dashboard can show
 *Elevated* or *Critical* while your phone only gets one "while you were offline" summary.
 
 To stop flickering, a higher level has to be seen twice in a row (about a minute)
@@ -257,6 +258,34 @@ once it's up. Don't also run `python -m sitrep` at the same time: both would use
 - After changing `config.yaml`: `docker compose restart sitrep`
 - After changing `.env`: `docker compose up -d` (a restart doesn't re-read `.env`)
 - After updating sitrep's code: `docker compose up -d --build`
+
+**Updating with a way back.** Keep the version you're running and a copy of its data
+first. In the sitrep folder, one line at a time:
+
+```powershell
+docker tag sitrep:local sitrep:before
+docker compose build
+docker compose stop
+Copy-Item data "data-backup-$(Get-Date -Format yyyy-MM-dd-HHmm)" -Recurse
+docker compose up -d
+```
+
+Copy the whole `data` folder, and only while sitrep is stopped: the newest data sits in a
+second file beside `sitrep.db`, so a copy of that file alone can't be used. Your backup
+holds the same private data as `data`, so look after it the same way.
+
+To go back to the version you kept:
+
+```powershell
+docker tag sitrep:before sitrep:local
+docker compose up -d
+```
+
+Leave out `--build`, which would build the new code again. `config.yaml` comes from this
+folder, not from the kept version, so if `docker compose logs sitrep` says it has a
+problem, take out the settings it names and run `docker compose up -d` again. You only
+need the copy of `data` if the database itself is damaged; putting it back loses
+everything since.
 
 ## Deploying on a Synology NAS (Container Manager)
 
@@ -953,13 +982,30 @@ counted. The data is © Transport for NSW, under [CC BY 4.0](https://creativecom
 ### AEMO (electricity grid)
 
 [AEMO](https://www.aemo.com.au/) runs the east-coast electricity grid (the NEM).
-Every 5 minutes sitrep reads the summary behind AEMO's public
-[NEM data dashboard](https://www.aemo.com.au/energy-systems/electricity/national-electricity-market-nem/data-nem/data-dashboard-nem):
-each region's demand, price and market flags, plus AEMO's 10 latest market notices
-(about 12 kB per check). At start-up it also fetches the last day of notices from
-[NEMWeb](https://nemweb.com.au/Reports/Current/Market_Notice/), AEMO's public file
-server, and two days of 5-minute demand for the chart (about 0.9 MB, once). If ever
-all 10 notices in a check are new to sitrep, it fills in the gap from NEMWeb again.
+Every 5 minutes sitrep reads two folders on NEMWeb, AEMO's public file server, which
+needs no key:
+
+- [market notices](https://nemweb.com.au/Reports/Current/Market_Notice/), where AEMO's
+  supply warnings are. It fetches the ones it hasn't read yet, and at start-up the last
+  day or two of them (about 50 small files);
+- [5-minute figures](https://nemweb.com.au/Reports/Current/DispatchIS_Reports/): each
+  region's demand, price and market flags.
+
+That's about 70 kB a check, or 20 MB a day. For the chart it also reads the end of
+AEMO's monthly demand file (40 kB), which stops at last midnight. After a restart, the
+chart's figures for today fill in from the 5-minute files, at up to 12 files a check: up
+to 2 hours and 6 MB, late in the day.
+
+If one of the two can't be read, sitrep carries on with the other and says what's missing
+under "What sitrep can't see" (if a quiet grid stays that way for 20 minutes, it only says
+the source is frozen). A supply warning still counts without demand figures, and a sudden
+fall in demand still counts without the notices.
+
+If AEMO goes quiet while your region has a critical warning, it stays critical for up to
+12 hours, because silence in an emergency doesn't mean it's over. The status says what
+sitrep can't read, and it looks again every 5 minutes. But if sitrep restarts while AEMO
+still isn't answering, it forgets the warning until AEMO is back. (If it's your own
+internet that's down, the status says that instead.)
 
 | What AEMO says about your region (NSW unless you change it) | Status |
 |---|---|
@@ -972,8 +1018,9 @@ all 10 notices in a check are new to sitrep, it fills in the gap from NEMWeb aga
 Prices are shown but not judged, because price spikes are routine on hot evenings.
 
 Why 25% for demand: on ordinary days, passing clouds over rooftop solar move NSW
-demand by up to about 13% in half an hour, and Victoria's by up to about 18%. When
-transmission towers fell in Victoria on 13 February 2024, Victorian demand fell 27%.
+and Victorian demand by up to about 18% in half an hour (the most from October to
+December 2026). When transmission towers fell in Victoria on 13 February 2024,
+Victorian demand fell 27%.
 The tests replay that day, and NSW's June 2022 reserve warnings and market
 suspension, from AEMO's own records.
 
@@ -982,12 +1029,14 @@ To watch another state, set `sources.aemo.region` in `config.yaml` to `QLD1`,
 notices about load shedding anywhere, and they also appear on the timeline.
 
 AEMO is in the **stress** category, with a national **power** scope. Its 5-minute
-figures carry their own times, so if they stop moving on for 20 minutes the source shows
-as **frozen** rather than quietly repeating old figures. A notice sitrep first sees long
-after AEMO issued it (after an outage, say) still shows, but can't set off an alert.
+figures carry their own times, so if they stop moving on for 20 minutes, or the notices
+can't be read for that long, a quiet source shows as **frozen** rather than quietly
+repeating "normal". Old demand and price figures are greyed out, even during a warning. A
+notice sitrep first sees more than an hour after AEMO issued it (after an outage, say)
+still shows, but can't set off an alert (`alert_recency_minutes`).
 
-aemo.com.au itself sits behind a bot check, so sitrep doesn't use it; the dashboard
-data and NEMWeb are open to programs. AEMO's
+aemo.com.au itself sits behind a bot check, and the data behind its dashboard now needs
+a key, so sitrep uses neither. NEMWeb is open to programs. AEMO's
 [copyright permissions](https://aemo.com.au/privacy-and-legal-notices/copyright-permissions)
 allow its material to be used for any purpose, as long as AEMO is credited, which
 the dashboard does.
@@ -1385,8 +1434,8 @@ blocking them (an ad blocker such as Pi-hole, say); take those checks out of
 
 **A tile says "Fetch failing".** That source's last tries failed, usually because the
 service itself is having trouble. The tile shows the last error and the last-known
-state. sitrep keeps retrying, waiting longer each time, up to 30 minutes apart, and
-tries every source again straight away when your internet comes back.
+state. sitrep keeps retrying, waiting longer each time, up to 30 minutes apart (5 for
+AEMO), and tries every source again straight away when your internet comes back.
 
 **A tile says "Frozen".** The source answers, but its data has stopped moving on: the
 newest timestamp inside it is older than the source's `content_age_budget_minutes`.

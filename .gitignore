@@ -3,6 +3,7 @@
 
 # sitrep's database and other local data
 /data/
+/data-backup-*/
 
 # Local tool settings
 .claude/

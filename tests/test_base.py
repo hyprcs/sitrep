@@ -101,6 +101,26 @@ async def test_polling_adapter_records_failures_without_crashing(ctx):
     assert view.level == Level.FAILING  # never reported as normal
 
 
+async def test_a_source_can_ask_not_to_wait_long_between_tries(ctx):
+    waits = []
+
+    class Impatient(BrokenPoller):
+        retry_max_seconds = 0.02
+
+        async def _sleep(self, seconds):
+            waits.append(seconds)
+            if len(waits) == 6:
+                raise asyncio.CancelledError
+
+    for kind, longest in ((Impatient, 0.02), (type("Patient", (Impatient,), {"retry_max_seconds": 9.0}), 0.05)):
+        waits.clear()
+        adapter = kind(ctx, PollingSettings(interval_seconds=0.01))
+        adapter.register()
+        with pytest.raises(asyncio.CancelledError):
+            await adapter.run()
+        assert waits[-1] == pytest.approx(longest, rel=0.11)  # sitrep's own limit still counts if it's shorter
+
+
 class DroppyStream(StreamingAdapter):
     id = "droppy"
     name = "Droppy"

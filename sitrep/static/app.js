@@ -1177,13 +1177,14 @@ const perMWh = (value) => `${value < 0 ? "−" : ""}$${wholeNumber.format(Math.a
 function renderGrid(sources) {
   const source = sources.find((s) => s.id === "aemo");
   const details = source?.details;
-  $("#grid-block").hidden = !details?.now;
-  if (!details?.now) return;
+  $("#grid-block").hidden = !details?.region_name;
+  if (!details?.region_name) return;
   const key = `${source.observed_at}|${source.level}`;
   if (key === app.gridKey) return;
   app.gridKey = key;
-  const stale = !LIVE.includes(source.level);
-  $("#grid-card").classList.toggle("is-stale", stale);
+  // The figures and the supply warnings can go stale separately, so a frozen source isn't all old.
+  const failing = source.level === "failing";
+  $("#grid-card").classList.toggle("is-stale", failing);
   const name = details.region_name;
   $("#grid-title").textContent = `${name} electricity grid`;
 
@@ -1194,16 +1195,23 @@ function renderGrid(sources) {
     return node;
   };
   const home = conditions.filter((c) => c.home);
-  const now = details.now;
+  const now = details.now || {}; // no figures yet, or AEMO's figures can't be read
+  // Without AEMO's notices, no warnings on the list doesn't mean there are none.
+  const noNotices = failing || (details.unread || []).includes("notices");
+  const oldFigures = !failing && now.at != null && nowSeconds() - now.at > (source.content_budget || 1200);
   const unit = (text) => h("span", { class: "unit", text });
   $("#grid-stats").replaceChildren(
     gridStat("Demand", now.demand == null ? "No figure" : [wholeNumber.format(now.demand), unit("MW")]),
     gridStat("Price", now.price == null ? "No figure"
       : [`${now.price < 0 ? "−" : ""}$${wholeNumber.format(Math.abs(now.price))}`, unit("/MWh")]),
-    gridStat("Supply", home.length ? home.map((c) => chip(c, c.label)) : pill("normal", "No warnings", true)));
+    gridStat("Supply", home.length ? home.map((c) => chip(c, c.label))
+      : noNotices ? pill("stale", "Can't check", true) : pill("normal", "No warnings", true)));
+
+  for (const stat of [...$("#grid-stats").children].slice(0, 2)) stat.classList.toggle("is-old", oldFigures);
 
   const chart = details.chart;
   app.gridChart = chart;
+  $("#grid-chart").classList.toggle("is-old", oldFigures);
   $("#grid-chart").replaceChildren(...(chart ? gridChart(chart)
     : [h("p", { class: "net-nochart", text: "The chart fills in as AEMO's figures arrive." })]));
   if (chart) {
@@ -1214,19 +1222,23 @@ function renderGrid(sources) {
   const away = conditions.filter((c) => !c.home && (c.level === "elevated" || c.level === "critical"));
   $("#grid-elsewhere").replaceChildren(...(away.length
     ? ["Elsewhere in the NEM: ", ...away.map((c) => chip(c, `${c.label}, ${c.region_name}`))]
-    : ["Elsewhere in the NEM: no load shedding or serious supply shortfalls."]));
+    : [noNotices ? "Elsewhere in the NEM: sitrep can't check for load shedding right now."
+      : "Elsewhere in the NEM: no load shedding or serious supply shortfalls."]));
 
   const hours = details.notice_hours;
   $("#grid-notices-title").textContent = `AEMO notices about ${name}, last ${hours} hours`;
   const notices = details.notices || [];
   $("#grid-notices").replaceChildren(...(notices.length ? notices.map(gridNotice)
-    : [h("li", { class: "empty", text: `None about ${name} or about load shedding elsewhere.` })]));
+    : [h("li", { class: "empty", text: noNotices ? "sitrep can't read AEMO's notices right now."
+      : `None about ${name} or about load shedding elsewhere.` })]));
 
   const routine = details.notices_total - details.notices_shown_of;
   const parts = [];
   if (details.notices_shown_of > notices.length) parts.push(`Showing the latest ${notices.length} of ${details.notices_shown_of}.`);
   if (routine > 0) parts.push(`${routine} routine ${routine === 1 ? "notice" : "notices"} not shown.`);
-  parts.push(stale ? "AEMO hasn't updated for a while, so this is what it last said."
+  parts.push(!now.at ? "No demand figures from AEMO yet."
+    : failing ? "AEMO hasn't updated for a while, so this is what it last said."
+    : oldFigures ? `Demand and price are from ${clockFormat.format(new Date(now.at * 1000))}: sitrep can't get newer ones.`
     : `Figures for the 5 minutes to ${clockTime(now.at)}.`);
   $("#grid-meta").textContent = parts.join(" ");
 }

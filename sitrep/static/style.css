@@ -627,6 +627,7 @@ body.disconnected .page { opacity: 0.6; filter: saturate(0.4); }
 .grid-stat-value .unit { margin-left: -6px; color: var(--ink-2); font-size: 15px; font-weight: 500; letter-spacing: 0; }
 .grid-stat-value .pill { color: var(--ink); font-size: 18px; font-weight: 550; letter-spacing: -0.01em; }
 .grid-stat-value .pill.lvl-elevated, .grid-stat-value .pill.lvl-critical { color: var(--lvl); }
+.grid-stat.is-old, .grid-chart.is-old { opacity: 0.55; }
 /* The megawatt labels sit in a gutter to the left of the plot, not over the line. */
 .grid-chart { height: 150px; margin-left: 72px; }
 .gutter { margin-left: 72px; }
