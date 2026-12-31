@@ -64,8 +64,7 @@ local model ([the design](docs/design-mesh-and-brief.md)).
 Every source reports **normal**, **elevated** or **critical**, with a one-line reason.
 Sources are grouped into categories: **connectivity** (your own line), **network
 measurement**, **official**, **cyber intel**, **news**, **social**, **stress** (the
-grid, and later fuel) and **sensors**. Some categories have no sources yet; they fill
-in as sources are added.
+grid and fuel prices) and **sensors** (aircraft).
 
 Every raised source also says what it's about (its *scope*): Australia-wide trouble with
 the **internet**, **cyber**, **power**, **fuel** or **security**; **Sydney** as a whole;
@@ -138,7 +137,7 @@ One page, in dark mode, that works on a phone. From the top:
   is ok.
 - **Stories from more than one kind of source:** shown only when there are some, with
   triangulated ones (official, news and social) first, each listing what's in it.
-- **Categories:** the four categories and why each is at its level.
+- **Categories:** the eight categories and why each is at its level.
 - **Sources:** one tile per source with its status, reason, when it last updated, how
   old the newest data inside its last answer was, and a link to the source. A source
   that's fetch failing or frozen says so and shows its last-known state. The "Your
@@ -165,9 +164,9 @@ Click **Map** at the top of the dashboard for a map of Greater Sydney showing ho
 every incident sources have placed on it, coloured by how much each matters here: red
 for critical, amber for elevated, orange for a Watch and Act or Emergency Warning
 further away or a major road hazard, grey for the rest; road hazards have a blue
-outline. Click a point for its details. Today that's the RFS incidents and Live
-Traffic's road hazards; train disruptions and news stories join as those sources are
-added.
+outline. Click a point for its details. The points are RFS incidents, Live Traffic's
+road hazards, headlines and busy terms that name a suburb, story clusters, convergences
+and circling aircraft.
 
 **It works with no internet at all.** The mapping library, its fonts and icons are part
 of sitrep, and the streets come from a basemap file sitrep keeps on your computer or NAS.
@@ -488,12 +487,18 @@ in every message.
 - **Worse news goes out straight away.** Critical makes a sound; elevated arrives
   silently, because with this many categories it will come more often (set
   `elevated_makes_sound: true` under `alerts` to change that). For example:
-  > 🛑 **sitrep: Critical**
-  > AEMO electricity grid: AEMO directed load shedding in Victoria 27 minutes ago; AEMO
-  > declared an actual LOR3 in Victoria 34 minutes ago: there isn't enough supply, so
-  > some customers are being cut off; …
-  > Since 7:06 pm.
+  > ⚠️ **Elevated: Gas leak, Sydney CBD**
+  > Gas leak on Elizabeth Street just past King Street (attending: Emergency services,
+  > Transport for NSW, Utility Company), since 10:15 am.
+  > Also nearby: 2 people posting about Sydney, Moore Park; aircraft circling near
+  > Rushcutters Bay for 39 minutes.
+  > Not linked: 1 other busy word.
+  > Since 12:57 pm.
   > Open the dashboard (a link, if you set SITREP_DASHBOARD_URL)
+
+  The first line says what's happening and where, because it's what a locked phone
+  shows. "Not linked" is anything else raised at the same time that isn't about the
+  same thing.
 - **The all-clear is sent silently, and only once it has stuck.** The overall level
   already needs 15 calm minutes to come down. The message waits a further
   `all_clear_after_minutes` (30) after that. If things flare up again in the meantime,
@@ -1075,7 +1080,7 @@ place the headline names, for 7 days. **It never fetches the articles.** The til
 suburb go on the [map](#the-map) (white outline) for 6 hours.
 
 News never raises the level on its own. Headlines are what story clusters are made from
-(the next part of step 4): a group of items from news, official and social sources about
+([below](#story-clusters)): a group of items from news, official and social sources about
 one event.
 
 **Place names.** sitrep finds suburbs with a list of every NSW suburb and locality and
@@ -1187,6 +1192,11 @@ otherwise it's about Sydney as a whole. So it can back up another signal about t
 place, but can't make the overall status Elevated on its own. The tile's **Show busiest
 terms** lists flagged terms first (suburbs before other words) with example headlines and
 posts. It needs 7 days of history, and shows **learning** until then.
+
+One story can make many words busy at once, so flagged terms that are mostly in the same
+headlines and posts are grouped into a **topic**, named after its busiest phrase and shown
+with the headline that fits it best. Grouping only changes how busy terms are described:
+each one is still scored separately.
 
 Everyday words never count, and the list under `terms: stopwords:` in `config.yaml` is
 yours to edit: add any word that keeps coming up without meaning anything. The numbers
